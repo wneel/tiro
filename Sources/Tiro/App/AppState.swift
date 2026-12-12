@@ -9,8 +9,8 @@ final class AppState: ObservableObject {
 
 	@Published private(set) var recordingAppName: String?
 	@Published private(set) var recordingStartedAt: Date?
-	/// The call app let go of the microphone: nothing is captured, and the file is saved unless the call comes back.
-	@Published private(set) var isFinishing = false
+	@Published private(set) var isWaitingForMicrophone = false
+	@Published private var pendingSaves = 0
 	/// An in-person meeting started from the menu: microphone only, stopped from the menu or by long silence.
 	@Published private(set) var isInPerson = false
 	/// Ticks every second while recording, so the elapsed time redraws.
@@ -19,12 +19,13 @@ final class AppState: ObservableObject {
 	let preferences = Preferences.shared
 	private let recorder = CallRecorder()
 	private var detector: CallDetector?
-	private var stopTask: Task<Void, Never>?
+	private var terminationReply: (() -> Void)?
 	private var timer: Timer?
 	private var cancellables = Set<AnyCancellable>()
 	private var started = false
 
 	var isRecording: Bool { recordingAppName != nil }
+	var isSaving: Bool { pendingSaves > 0 }
 
 	/// An in-person recording stops by itself after this much silence, in case it was left running.
 	static let inPersonSilenceLimit: TimeInterval = 600
@@ -57,7 +58,7 @@ final class AppState: ObservableObject {
 	// MARK: Status
 
 	var statusText: String {
-		if isFinishing { return String(localized: "Call ended · saving…") }
+		if isWaitingForMicrophone { return String(localized: "Microphone released · waiting to reconnect…") }
 		if isInPerson, let start = recordingStartedAt {
 			let elapsed = Self.formatDuration(now.timeIntervalSince(start))
 			return String(localized: "Recording in person · \(elapsed)")
@@ -66,6 +67,7 @@ final class AppState: ObservableObject {
 			let elapsed = Self.formatDuration(now.timeIntervalSince(start))
 			return String(localized: "Recording \(app) · \(elapsed)")
 		}
+		if isSaving { return String(localized: "Saving recording…") }
 		if preferences.isPaused, let until = preferences.pausedUntil {
 			if until == .distantFuture { return String(localized: "Paused until you resume") }
 			let time = until.formatted(date: Calendar.current.isDateInToday(until) ? .omitted : .abbreviated, time: .shortened)
@@ -94,27 +96,19 @@ final class AppState: ObservableObject {
 			Log.info("Call in \(call.appName) not recorded: Tiro is paused")
 			return
 		}
-		if let stopTask {
-			// The previous recording is still being finalized.
-			Task {
-				await stopTask.value
-				if self.detector?.currentCall == call { self.beginRecording(call) }
-			}
-			return
-		}
 		beginRecording(call)
 	}
 
 	private func microphoneReleased() {
 		guard isRecording, !isInPerson else { return }
 		recorder.suspend()
-		isFinishing = true
+		isWaitingForMicrophone = true
 	}
 
 	private func microphoneRetaken() {
 		guard !isInPerson else { return }
 		if isRecording {
-			isFinishing = false
+			isWaitingForMicrophone = false
 			recorder.resume()
 		} else if let call = detector?.currentCall {
 			// Auto-record was resumed while the call app had let go of the microphone.
@@ -158,7 +152,7 @@ final class AppState: ObservableObject {
 
 	/// Starts recording the microphone for a meeting in the room. Works while auto-record is paused.
 	func startInPerson() {
-		guard !isRecording, stopTask == nil else { return }
+		guard !isRecording, terminationReply == nil else { return }
 		let folder = preferences.recordingsFolder
 		guard ensureFolder(folder) else { return }
 		do {
@@ -180,7 +174,7 @@ final class AppState: ObservableObject {
 	}
 
 	private func checkInPersonSilence() {
-		guard isInPerson, stopTask == nil, let silence = recorder.secondsSinceVoice(), silence >= Self.inPersonSilenceLimit else { return }
+		guard isInPerson, let silence = recorder.secondsSinceVoice(), silence >= Self.inPersonSilenceLimit else { return }
 		Log.info("In-person recording stopped after \(Int(silence)) s of silence")
 		stopRecording(trimToLastVoice: true)
 		Notifier.shared.post(
@@ -189,26 +183,31 @@ final class AppState: ObservableObject {
 		)
 	}
 
-	@discardableResult
-	private func stopRecording(trimToLastVoice: Bool = false) -> Task<Void, Never> {
-		if let stopTask { return stopTask }
-		guard let appName = recordingAppName else { return Task {} }
+	private func stopRecording(trimToLastVoice: Bool = false) {
+		guard let appName = recordingAppName else { return }
+		recorder.stop(trimToLastVoice: trimToLastVoice) { result in
+			self.handleFinished(result, appName: appName)
+			self.pendingSaves -= 1
+			if self.pendingSaves == 0 {
+				let reply = self.terminationReply
+				self.terminationReply = nil
+				reply?()
+			}
+		}
+		pendingSaves += 1
 		recordingAppName = nil
 		recordingStartedAt = nil
-		isFinishing = false
+		isWaitingForMicrophone = false
 		isInPerson = false
-		let task = Task {
-			let result = await self.recorder.stop(trimToLastVoice: trimToLastVoice)
-			self.stopTask = nil
-			self.handleFinished(result, appName: appName)
-		}
-		stopTask = task
-		return task
 	}
 
-	/// Stops and saves the current recording, if any.
-	func finishRecording() async {
-		await stopRecording().value
+	/// Returns true when AppKit needs to wait for the current recording or any pending saves.
+	func finishForTermination(_ reply: @escaping () -> Void) -> Bool {
+		detector?.stop()
+		stopRecording()
+		guard isSaving else { return false }
+		terminationReply = reply
+		return true
 	}
 
 	private func handleFinished(_ recording: FinishedRecording?, appName: String) {
@@ -302,14 +301,6 @@ final class AppState: ObservableObject {
 		if ensureFolder(folder) { Finder.open(folder) }
 	}
 
-	func quit() {
-		Task {
-			await finishRecording()
-			Log.info("Quit")
-			exit(0)
-		}
-	}
-
 	@discardableResult
 	private func ensureFolder(_ folder: URL) -> Bool {
 		do {
@@ -356,7 +347,7 @@ final class AppState: ObservableObject {
 	}
 
 	private func tick() {
-		if isRecording, !isFinishing { now = Date() }
+		if isRecording, !isWaitingForMicrophone { now = Date() }
 		checkInPersonSilence()
 		if let until = preferences.pausedUntil, until <= Date() {
 			preferences.pausedUntil = nil

@@ -12,6 +12,7 @@ let package = Package(
 			swiftSettings: [.swiftLanguageMode(.v5)],
 			linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]
 		),
+		.testTarget(name: "TiroTests", dependencies: ["Tiro"]),
 		.binaryTarget(
 			name: "whisper",
 			url: "https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-b5454-xcframework.zip",

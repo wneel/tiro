@@ -49,12 +49,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 	/// Finishes the file on logout or Cmd-Q from a window, so the recording is not left for recovery.
 	func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
 		MainActor.assumeIsolated {
-			guard AppState.shared.isRecording else { return .terminateNow }
-			Task {
-				await AppState.shared.finishRecording()
+			let waiting = AppState.shared.finishForTermination {
 				sender.reply(toApplicationShouldTerminate: true)
 			}
-			return .terminateLater
+			return waiting ? .terminateLater : .terminateNow
 		}
+	}
+
+	func applicationWillTerminate(_ notification: Notification) {
+		Log.info("Quit")
 	}
 }

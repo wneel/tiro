@@ -56,7 +56,7 @@ final class CafWriter {
 
 	init(url: URL) throws {
 		self.url = url
-		fd = open(url.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+		fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
 		guard fd >= 0 else { throw CaptureError.file("Cannot create \(url.path): \(String(cString: strerror(errno)))") }
 		scratchFrames = 16_384
 		scratch = .allocate(capacity: scratchFrames * Self.channels)

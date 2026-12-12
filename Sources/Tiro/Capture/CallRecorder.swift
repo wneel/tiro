@@ -11,8 +11,8 @@ struct FinishedRecording {
 /// Records one call: the default microphone on the left channel, every other process's audio output on
 /// the right, into a crash-safe CAF under `<folder>/.inprogress/`, then an AAC .m4a in `<folder>` on stop.
 ///
-/// Thread-safe. Meant to be driven from the main actor: `start` blocks for the ~50 ms Core Audio setup,
-/// `stop` suspends while the file is finalised and encoded off the main thread.
+/// Thread-safe. Meant to be driven from the main actor: `start` blocks for the ~50 ms Core Audio setup.
+/// `stop` releases the active recording and reports the result after background encoding.
 final class CallRecorder {
 	/// A call is detected; an in-person meeting is started from the menu and records the microphone only.
 	enum Kind {
@@ -83,8 +83,7 @@ final class CallRecorder {
 		} catch {
 			throw CaptureError.file("Cannot create \(inProgress.path): \(error.localizedDescription)")
 		}
-		let tempURL = RecordingName.unique(in: inProgress, base: RecordingName.base(startedAt: startedAt, appName: appName), ext: "caf")
-		_ = Self.claim(tempURL)
+		let tempURL = RecordingName.unique(in: inProgress, base: RecordingName.base(startedAt: startedAt, appName: appName), ext: "caf", isAvailable: Self.claim)
 		let writer: CafWriter
 		do {
 			writer = try CafWriter(url: tempURL)
@@ -155,16 +154,15 @@ final class CallRecorder {
 		locked { current }?.writer.secondsSinceVoice()
 	}
 
-	/// Stops capture and returns the saved .m4a, or nil when it was too short to keep (its file is deleted).
+	/// Queues capture teardown before any subsequent setup and delivers the saved file on the main actor.
 	/// With `trimToLastVoice`, the saved file ends shortly after the microphone last carried sound.
-	func stop(trimToLastVoice: Bool = false) async -> FinishedRecording? {
-		let recording: Recording? = locked {
-			let recording = current
+	func stop(trimToLastVoice: Bool = false, onFinished: @escaping @MainActor (FinishedRecording?) -> Void) {
+		locked {
+			guard let recording = current else {
+				DispatchQueue.main.async { onFinished(nil) }
+				return
+			}
 			current = nil
-			return recording
-		}
-		guard let recording else { return nil }
-		return await withCheckedContinuation { continuation in
 			control.async {
 				recording.stopped = true
 				recording.pendingRebuild?.cancel()
@@ -172,10 +170,11 @@ final class CallRecorder {
 				recording.systemListeners = []
 				recording.session?.invalidate()
 				recording.session = nil
-				let summary = recording.writer.finish()
 				Self.conversionQueue.async {
-					defer { Self.release(recording.tempURL) }
-					continuation.resume(returning: Self.finalize(recording, summary: summary, trimToLastVoice: trimToLastVoice))
+					let summary = recording.writer.finish()
+					let result = Self.finalize(recording, summary: summary, trimToLastVoice: trimToLastVoice)
+					Self.release(recording.tempURL)
+					DispatchQueue.main.async { onFinished(result) }
 				}
 			}
 		}
@@ -311,7 +310,7 @@ final class CallRecorder {
 		let began = Date()
 		do {
 			try AudioExport.encodeM4A(from: caf, to: partial, monoFromLeft: kind == .inPerson, maxFrames: maxFrames)
-			let destination = RecordingName.unique(in: folder, base: base, ext: "m4a")
+			let destination = RecordingName.uniqueOutput(in: folder, base: base, ext: "m4a")
 			try fileManager.moveItem(at: partial, to: destination)
 			try? fileManager.removeItem(at: caf)
 			let bytes = (try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
@@ -319,7 +318,7 @@ final class CallRecorder {
 			return FinishedRecording(audioURL: destination, appName: appName, startedAt: startedAt, duration: duration)
 		} catch {
 			try? fileManager.removeItem(at: partial)
-			let fallback = RecordingName.unique(in: folder, base: base, ext: "caf")
+			let fallback = RecordingName.uniqueOutput(in: folder, base: base, ext: "caf")
 			Log.error("AAC encoding failed (\(error.localizedDescription)); keeping the uncompressed file as \(fallback.lastPathComponent)")
 			do {
 				try fileManager.moveItem(at: caf, to: fallback)
@@ -379,18 +378,23 @@ final class CallRecorder {
 	}
 
 	/// Marks a temp file as owned by a recording or a conversion. Returns false if someone already owns it.
-	/// Keyed by file name, which is unique inside `.inprogress`: full paths are not comparable, because
-	/// `standardizedFileURL` keeps or drops the `/private` prefix depending on whether the file exists yet.
 	private static func claim(_ url: URL) -> Bool {
+		let path = tempPath(url)
 		busyLock.lock()
 		defer { busyLock.unlock() }
-		return busyFiles.insert(url.lastPathComponent).inserted
+		return busyFiles.insert(path).inserted
 	}
 
 	private static func release(_ url: URL) {
+		let path = tempPath(url)
 		busyLock.lock()
 		defer { busyLock.unlock() }
-		busyFiles.remove(url.lastPathComponent)
+		busyFiles.remove(path)
+	}
+
+	// Resolve the existing directory so the key is stable before creation and after removal.
+	private static func tempPath(_ url: URL) -> String {
+		url.deletingLastPathComponent().resolvingSymlinksInPath().appendingPathComponent(url.lastPathComponent).path
 	}
 
 	private static func decibels(_ peak: Float) -> String {
@@ -422,14 +426,24 @@ enum RecordingName {
 	}
 
 	/// `<base>.<ext>`, or `<base> 2.<ext>`, `<base> 3.<ext>`... when taken.
-	static func unique(in directory: URL, base: String, ext: String) -> URL {
+	static func unique(in directory: URL, base: String, ext: String, isAvailable: (URL) -> Bool = { _ in true }) -> URL {
 		var candidate = directory.appendingPathComponent("\(base).\(ext)")
 		var index = 2
-		while FileManager.default.fileExists(atPath: candidate.path) {
+		while FileManager.default.fileExists(atPath: candidate.path) || !isAvailable(candidate) {
 			candidate = directory.appendingPathComponent("\(base) \(index).\(ext)")
 			index += 1
 		}
 		return candidate
+	}
+
+	/// AAC and fallback CAF files share the same transcript extensions.
+	static func uniqueOutput(in directory: URL, base: String, ext: String) -> URL {
+		unique(in: directory, base: base, ext: ext) { candidate in
+			let stem = candidate.deletingPathExtension()
+			return ["m4a", "caf", "txt", "srt"].allSatisfy {
+				!FileManager.default.fileExists(atPath: stem.appendingPathExtension($0).path)
+			}
+		}
 	}
 
 	static func parse(_ base: String) -> (startedAt: Date, appName: String)? {

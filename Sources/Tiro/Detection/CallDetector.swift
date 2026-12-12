@@ -9,22 +9,21 @@ struct ActiveCall: Equatable {
 
 /// Polls Core Audio's process list and reports a call while a watched app holds the microphone.
 /// A call starts on the first poll that sees one. When the app lets go of the microphone the call is
-/// released at once, so the recorder can let go too, and it ends once no watched app has held the
-/// microphone for 20 consecutive seconds; taking it back within that window resumes the same call.
+/// released at once, so the recorder can let go too. A mic interruption shorter than the grace period
+/// resumes the same call. Once the grace period expires, the next activity starts a new call.
 /// `start`, `stop` and the callbacks all live on the main thread.
 final class CallDetector {
 	static let pollInterval: TimeInterval = 1
-	static let endDelay: TimeInterval = 20
 
 	var onCallStarted: ((ActiveCall) -> Void)?
-	/// The call app released the microphone; the call ends unless it takes it back within `endDelay`.
+	/// The call app released the microphone; the call ends unless it takes it back within the grace period.
 	var onMicrophoneReleased: (() -> Void)?
 	/// The call app took the microphone back before the call ended.
 	var onMicrophoneRetaken: (() -> Void)?
 	var onCallEnded: (() -> Void)?
 	private(set) var currentCall: ActiveCall?
 	/// True while the call app actually holds the microphone, false during the grace window after it let go.
-	var isMicrophoneHeld: Bool { currentCall != nil && !released }
+	var isMicrophoneHeld: Bool { currentCall != nil && releasedAt == nil }
 
 	struct InputProcess: Equatable {
 		let pid: pid_t
@@ -37,7 +36,7 @@ final class CallDetector {
 	private var generation = 0
 	private var lastHeldAt: TimeInterval = 0
 	private var lastHolders: [String] = []
-	private var released = false
+	private var releasedAt: TimeInterval?
 
 	init(preferences: Preferences) {
 		self.preferences = preferences
@@ -52,7 +51,8 @@ final class CallDetector {
 		timer.schedule(deadline: .now(), repeating: Self.pollInterval, leeway: .milliseconds(250))
 		timer.setEventHandler { [weak self] in
 			let holders = Self.processesHoldingInput(excluding: ownPID)
-			DispatchQueue.main.async { self?.evaluate(holders, generation: generation) }
+			let sampledAt = ProcessInfo.processInfo.systemUptime
+			DispatchQueue.main.async { self?.evaluate(holders, at: sampledAt, generation: generation) }
 		}
 		self.timer = timer
 		timer.resume()
@@ -66,42 +66,53 @@ final class CallDetector {
 		self.timer = nil
 		generation += 1
 		currentCall = nil
-		released = false
+		releasedAt = nil
 		lastHolders = []
 		Log.info("Call detection stopped")
 	}
 
-	private func evaluate(_ holders: [InputProcess], generation: Int) {
+	private func evaluate(_ holders: [InputProcess], at now: TimeInterval, generation: Int) {
 		guard generation == self.generation, timer != nil else { return }
 		let bundleIDs = holders.map(\.bundleID)
 		if bundleIDs != lastHolders {
 			lastHolders = bundleIDs
 			Log.info("Microphone held by: \(bundleIDs.isEmpty ? "nobody" : bundleIDs.joined(separator: ", "))")
 		}
-		let now = ProcessInfo.processInfo.systemUptime
 		let match = holders.lazy.compactMap { process in
 			self.preferences.watchedAppName(forBundleID: process.bundleID).map { ActiveCall(appName: $0, bundleID: process.bundleID) }
 		}.first
+		observe(match, at: now)
+	}
+
+	func observe(_ match: ActiveCall?, at now: TimeInterval) {
+		let splitCalls = preferences.splitCalls
+		let delay = preferences.callEndDelay
+		// Legacy mode checks for expiry only on idle polls, counting from the last active poll.
+		if let call = currentCall, let releasedAt, splitCalls || match == nil {
+			let graceStart = splitCalls ? releasedAt : lastHeldAt
+			if now - graceStart >= delay {
+				currentCall = nil
+				self.releasedAt = nil
+				Log.info("Call ended after a \(Int(delay)) s grace period (was \(call.appName), \(call.bundleID))")
+				onCallEnded?()
+			}
+		}
+
 		if let match {
 			lastHeldAt = now
 			if currentCall == nil {
 				currentCall = match
 				Log.info("Call started: \(match.appName) (\(match.bundleID)) holds the microphone")
 				onCallStarted?(match)
-			} else if released {
-				released = false
+			} else if releasedAt != nil {
+				releasedAt = nil
 				Log.info("\(match.appName) took the microphone back")
 				onMicrophoneRetaken?()
 			}
-		} else if let call = currentCall, !released {
-			released = true
+		} else if let call = currentCall, releasedAt == nil {
+			releasedAt = now
 			Log.info("\(call.appName) released the microphone")
 			onMicrophoneReleased?()
-		} else if let call = currentCall, now - lastHeldAt >= Self.endDelay {
-			currentCall = nil
-			released = false
-			Log.info("Call ended: no watched app has held the microphone for \(Int(Self.endDelay)) s (was \(call.appName), \(call.bundleID))")
-			onCallEnded?()
 		}
 	}
 

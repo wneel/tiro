@@ -30,11 +30,17 @@ struct WatchedApp: Codable, Identifiable, Hashable {
 
 /// Every user setting, persisted in UserDefaults. Read from the main thread.
 final class Preferences: ObservableObject {
+	static let callSplitDelayRange = 1...60
+	static let defaultCallSplitDelay = 5
+	static let legacyCallEndDelay: TimeInterval = 20
+
 	static let shared = Preferences()
-	private let store = UserDefaults.standard
+	private let store: UserDefaults
 
 	@Published var recordingsFolder: URL { didSet { store.set(recordingsFolder.path, forKey: "recordingsFolder") } }
 	@Published var watchedApps: [WatchedApp] { didSet { store.set(try? JSONEncoder().encode(watchedApps), forKey: "watchedApps") } }
+	@Published var splitCalls: Bool { didSet { store.set(splitCalls, forKey: "splitCalls") } }
+	@Published var callSplitDelay: Int { didSet { store.set(callSplitDelay, forKey: "callSplitDelay") } }
 	@Published var transcriptionEnabled: Bool { didSet { store.set(transcriptionEnabled, forKey: "transcriptionEnabled") } }
 	/// A `WhisperModel.rawValue`.
 	@Published var modelID: String { didSet { store.set(modelID, forKey: "modelID") } }
@@ -47,15 +53,23 @@ final class Preferences: ObservableObject {
 	@Published var pausedUntil: Date? { didSet { store.set(pausedUntil, forKey: "pausedUntil") } }
 	@Published var hasCompletedOnboarding: Bool { didSet { store.set(hasCompletedOnboarding, forKey: "hasCompletedOnboarding") } }
 
+	var callEndDelay: TimeInterval {
+		splitCalls ? TimeInterval(callSplitDelay) : Self.legacyCallEndDelay
+	}
+
 	var isPaused: Bool { (pausedUntil ?? .distantPast) > Date() }
 	var enabledBundlePrefixes: [String] { watchedApps.filter(\.enabled).map(\.bundlePrefix) }
 
-	private init() {
+	init(store: UserDefaults = .standard) {
+		self.store = store
 		let home = FileManager.default.homeDirectoryForCurrentUser
 		recordingsFolder = store.string(forKey: "recordingsFolder").map { URL(fileURLWithPath: $0, isDirectory: true) }
 			?? home.appendingPathComponent("Tiro", isDirectory: true)
 		watchedApps = store.data(forKey: "watchedApps").flatMap { try? JSONDecoder().decode([WatchedApp].self, from: $0) }
 			?? WatchedApp.defaults
+		splitCalls = store.bool(forKey: "splitCalls")
+		let savedDelay = store.integer(forKey: "callSplitDelay")
+		callSplitDelay = Self.callSplitDelayRange.contains(savedDelay) ? savedDelay : Self.defaultCallSplitDelay
 		transcriptionEnabled = store.bool(forKey: "transcriptionEnabled")
 		modelID = store.string(forKey: "modelID") ?? "large-v3-turbo-q5_0"
 		customModelPath = store.string(forKey: "customModelPath")

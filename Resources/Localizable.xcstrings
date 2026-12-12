@@ -201,12 +201,12 @@
         }
       }
     },
-    "Call ended · saving…": {
+    "Call splitting": {
       "localizations": {
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Appel terminé · sauvegarde…"
+            "value": "Séparation des appels"
           }
         }
       }
@@ -441,6 +441,16 @@
         }
       }
     },
+    "If the microphone returns within the delay, Tiro continues the same recording. Turn off splitting to use the original 20-second grace period.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Si le microphone est de nouveau utilisé avant la fin du délai, Tiro reprend le même enregistrement. Désactivez la séparation pour retrouver le délai de 20 secondes."
+          }
+        }
+      }
+    },
     "In many countries, including France, everyone on a call must agree to be recorded. Tell them at the start of the call.": {
       "localizations": {
         "fr": {
@@ -517,6 +527,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Micro autorisé"
+          }
+        }
+      }
+    },
+    "Microphone released · waiting to reconnect…": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Microphone libéré · reconnexion en attente…"
           }
         }
       }
@@ -867,6 +887,16 @@
         }
       }
     },
+    "Saving recording…": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enregistrement en cours de sauvegarde…"
+          }
+        }
+      }
+    },
     "Settings…": {
       "localizations": {
         "fr": {
@@ -893,6 +923,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Code source sur GitHub"
+          }
+        }
+      }
+    },
+    "Split calls after a microphone interruption": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Séparer les appels après une interruption du microphone"
           }
         }
       }
@@ -1239,6 +1279,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Version %@ (%@)"
+          }
+        }
+      }
+    },
+    "Wait %lld s for the microphone to return": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Attendre %lld s la reprise du microphone"
           }
         }
       }

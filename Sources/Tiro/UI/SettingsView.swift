@@ -138,6 +138,19 @@ private struct AppsSettings: View {
 	var body: some View {
 		Form {
 			Section {
+				Toggle("Split calls after a microphone interruption", isOn: $preferences.splitCalls)
+				if preferences.splitCalls {
+					Stepper("Wait \(preferences.callSplitDelay) s for the microphone to return",
+						value: $preferences.callSplitDelay, in: Preferences.callSplitDelayRange)
+				}
+			} header: {
+				Text("Call splitting")
+			} footer: {
+				Text("If the microphone returns within the delay, Tiro continues the same recording. Turn off splitting to use the original 20-second grace period.")
+					.foregroundStyle(.secondary)
+			}
+
+			Section {
 				ForEach($preferences.watchedApps) { $app in
 					HStack(spacing: 10) {
 						Toggle(isOn: $app.enabled) {

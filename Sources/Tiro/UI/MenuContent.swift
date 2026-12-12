@@ -12,8 +12,9 @@ struct MenuBarIcon: View {
 	}
 
 	private var symbol: String {
-		if state.isFinishing { return "hourglass" }
+		if state.isWaitingForMicrophone { return "mic.slash" }
 		if state.isRecording { return "record.circle.fill" }
+		if state.isSaving { return "hourglass" }
 		if preferences.isPaused { return "pause.circle" }
 		if queue.isTranscribing { return "text.bubble" }
 		return "waveform"
@@ -69,7 +70,7 @@ struct MenuContent: View {
 
 		Divider()
 
-		Button("Quit Tiro") { state.quit() }
+		Button("Quit Tiro") { NSApp.terminate(nil) }
 			.keyboardShortcut("q")
 	}
 }
